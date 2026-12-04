@@ -26,7 +26,7 @@ const empty = message => `<p class="empty">${esc(message)}</p>`;
     
     const pending = user.role === 'adviser' ? `<section class="card"><h3>Pending professors / teacher status</h3>${data.pendingProfessors.length ? `<table><thead><tr><th>Teacher</th><th>Subject</th><th>Period</th><th>Status</th></tr></thead><tbody>${data.pendingProfessors.map(item => `<tr><td>${esc(item.teacherName)}</td><td>${esc(item.subject)}</td><td>${esc(item.period)}</td><td>${badge(item.status)}</td></tr>`).join('')}</tbody></table>` : empty('No pending submissions.')}</section>` : '';
 
-    const passwordCard = `<section class="card"><h3>Change password</h3><form id="changePasswordForm">
+    const passwordCard = `<section class="card">${user.temporaryPassword ? '<p class="notice">An administrator gave you a temporary password. Change it to a private password now.</p>' : ''}<h3>${user.temporaryPassword ? 'Change temporary password' : 'Change password'}</h3><form id="changePasswordForm">
       <label class="field">Current password<input id="currentPassword" type="password" autocomplete="current-password" required></label>
       <label class="field">New password<input id="newPassword" type="password" minlength="8" autocomplete="new-password" required></label>
       <button>Update password</button><span id="passwordMessage" class="muted" role="status"></span></form></section>`;
@@ -40,6 +40,10 @@ const empty = message => `<p class="empty">${esc(message)}</p>`;
           currentPassword: document.getElementById('currentPassword').value,
           newPassword: document.getElementById('newPassword').value
         });
+        if (user.temporaryPassword) {
+          user.temporaryPassword = false;
+          localStorage.user = JSON.stringify(user);
+        }
         event.target.reset();
         message.textContent = 'Password updated.';
       } catch (error) { message.textContent = error.error || 'Password could not be updated.'; }

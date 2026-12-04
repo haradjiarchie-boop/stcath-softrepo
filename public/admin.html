@@ -29,13 +29,45 @@ async function load() {
     cachedOptions = options;
 
     box.innerHTML = `<div class="cards">${[['Students', stats.students], ['Teachers', stats.teachers], ['Sections', stats.sections]].map(([label, value]) => `<section class="card"><div class="metric">${value}</div><div class="muted">${label}</div></section>`).join('')}</div>
+      <section class="card"><h2>Password-change requests</h2><p class="muted">Verify the requester before approving. Set a temporary password and share it directly with them outside the portal; they should change it after signing in.</p><div id="passwordRequests"><p class="muted">Loading requests…</p></div></section>
       <section class="card"><h2>School records</h2><p class="muted">Register students and manage their email accounts on the <a href="students.html">Students</a> page.</p>
         <div class="toolbar"><div id="entityButtons">${Object.keys(entities).map(key => `<button class="${activeEntity === key ? '' : 'secondary'}" data-entity="${key}" onclick="selectEntity('${key}')">${key.replace('_', ' ')}</button>`).join('')}</div></div>
         <div id="recordPanel"></div></section>
       <section class="card"><h2>Grading formula and schedule slots</h2><p class="muted">Period options: Prelim, Midterm, Final. Component weights must total 1.00 (100%).</p><div id="configPanel"></div></section>
       <section class="card"><h2>Grade workflow</h2><p>Monitor uploads, request corrections, approve, and finalize student grades.</p><a href="grades.html">Open grade management</a></section>`;
-    await Promise.all([loadEntity(), loadConfig()]);
+    await Promise.all([loadEntity(), loadConfig(), loadPasswordRequests()]);
   } catch (error) { box.innerHTML = `<p class="err">${esc(error.error || error.message)}</p>`; }
+}
+
+async function loadPasswordRequests() {
+  const panel = document.getElementById('passwordRequests');
+  try {
+    const requests = await api('password/requests');
+    panel.innerHTML = requests.length ? requests.map(request => `<article class="card">
+      <div class="toolbar"><div><h3>${esc(request.name || request.email)}</h3><div class="muted">${esc(request.email)} · ${esc(request.role || 'account')} · Requested ${new Date(request.requestedAt).toLocaleString()}</div></div>${badge(request.status)}</div>
+      ${request.status === 'Pending' ? `<label class="field">Temporary password (at least 8 characters)<input id="temporaryPassword-${request._id}" type="password" minlength="8" autocomplete="new-password" required></label>
+        <div><button type="button" onclick="approvePasswordRequest('${request._id}')">Approve and set temporary password</button><button type="button" class="danger" onclick="denyPasswordRequest('${request._id}')">Deny</button></div>`
+        : `<p class="muted">${request.reviewedBy ? `Reviewed by ${esc(request.reviewedBy)} on ${new Date(request.reviewedAt).toLocaleString()}. ` : ''}${esc(request.reviewNote || '')}</p>`}
+      </article>`).join('') : '<p class="empty">No password-change requests.</p>';
+  } catch (error) { panel.innerHTML = `<p class="err">${esc(error.error || error.message || 'Could not load password requests.')}</p>`; }
+}
+
+async function approvePasswordRequest(id) {
+  const input = document.getElementById(`temporaryPassword-${id}`);
+  if (!input || input.value.length < 8) { alert('Choose a temporary password with at least 8 characters.'); return; }
+  try {
+    await api(`password/requests/${id}/approve`, 'POST', { temporaryPassword: input.value });
+    alert('The temporary password is set. Share it directly with the verified account owner.');
+    await loadPasswordRequests();
+  } catch (error) { alert(error.error || error.message || 'Could not approve this request.'); }
+}
+
+async function denyPasswordRequest(id) {
+  if (!confirm('Deny this password-change request?')) return;
+  try {
+    await api(`password/requests/${id}/deny`, 'POST', {});
+    await loadPasswordRequests();
+  } catch (error) { alert(error.error || error.message || 'Could not deny this request.'); }
 }
 
 function selectEntity(name) {

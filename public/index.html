@@ -12,9 +12,9 @@
 <label class="field"><span>Password</span><div class="pw-wrap"><input id="password" type="password" autocomplete="current-password" required placeholder="Enter password"><button type="button" class="toggle-pw" id="togglePwBtn" onclick="togglePassword()" title="Show/hide password" aria-label="Toggle password visibility">👁</button></div></label>
 <button class="submit" type="submit">Sign in</button><div id="message" class="error" role="alert"></div>
 </form><a class="forgot-link" href="#forgot-password" onclick="showForgotPassword(event)">Forgot password?</a>
-<form id="forgotForm" class="login forgot-form" hidden onsubmit="requestPasswordReset(event)"><h2>Reset your password</h2><p class="intro">Enter your account email and we’ll send a reset link if it’s registered.</p>
+<form id="forgotForm" class="login forgot-form" hidden onsubmit="requestPasswordReset(event)"><h2>Request a password reset</h2><p class="intro">An administrator will review your request and contact you separately if they approve it.</p>
 <label class="field"><span>Email address</span><input id="forgotEmail" type="email" autocomplete="email" required placeholder="name@school.edu.ph"></label>
-<button class="submit" type="submit">Send reset link</button><div id="forgotMessage" class="status" role="status" aria-live="polite"></div><a class="back-link" href="#" onclick="showLogin(event)">Back to sign in</a>
+<button class="submit" type="submit">Send request to admin</button><div id="forgotMessage" class="status" role="status" aria-live="polite"></div><a class="back-link" href="#" onclick="showLogin(event)">Back to sign in</a>
 </form></section>
 <script>
 function showForgotPassword(event) {
@@ -35,7 +35,7 @@ async function requestPasswordReset(event) {
   const message = document.getElementById('forgotMessage');
   message.textContent = '';
   try {
-    const response = await fetch('/api/password/forgot', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const response = await fetch('/api/password/requests', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: document.getElementById('forgotEmail').value }) });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not request a password reset.');

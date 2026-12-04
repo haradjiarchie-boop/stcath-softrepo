@@ -43,21 +43,6 @@ const emailTransport = () => {
     })
   };
 };
-const passwordResetUrl = token => {
-  if (!process.env.APP_BASE_URL) return null;
-  try {
-    const url = new URL(process.env.APP_BASE_URL);
-    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
-      (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname))) return null;
-    url.pathname = '/reset-password.html';
-    url.search = '';
-    url.hash = '';
-    url.searchParams.set('token', token);
-    return url.toString();
-  } catch {
-    return null;
-  }
-};
 const route = handler => (req, res) => Promise.resolve(handler(req, res)).catch(error => {
   console.error(error);
   res.status(500).json({ error: 'The request could not be completed.' });
@@ -110,61 +95,73 @@ app.post('/api/login', route(async (req, res) => {
   sessions.set(token, cleanUser(user));
   res.json({ token, user: cleanUser(user) });
 }));
-app.post('/api/password/forgot', route(async (req, res) => {
+app.post('/api/password/requests', route(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
     return sendError(res, 'Enter a valid email address.');
-  const mailer = emailTransport();
-  if (!mailer) return sendError(res, 'Password reset email is not configured. Contact the school administrator.', 503);
-  if (!passwordResetUrl('validation-token'))
-    return sendError(res, 'Password reset links are not configured. Contact the school administrator.', 503);
-
-  const genericMessage = 'If an account exists for that email, password reset instructions will be sent.';
+  const genericMessage = 'If an account exists for that email, your request has been sent to an administrator. Contact the administrator directly for status.';
   const user = await collection('users').findOne({ email });
   if (!user) return res.json({ message: genericMessage });
 
   const now = new Date();
-  const existing = await collection('password_resets').findOne({ userId: user._id });
-  if (existing && existing.createdAt > new Date(now.getTime() - 60 * 1000))
-    return res.json({ message: genericMessage });
-
-  const token = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hash(token);
-  const resetUrl = passwordResetUrl(token);
-  await collection('password_resets').updateOne({ userId: user._id }, {
-    $set: { tokenHash, createdAt: now, expiresAt: new Date(now.getTime() + 30 * 60 * 1000) }
-  }, { upsert: true });
-
   try {
-    await mailer.transport.sendMail({
-      from: mailer.from, to: email, subject: 'Reset your St. Catherine portal password',
-      text: `Use this link to reset your password. It expires in 30 minutes:\n\n${resetUrl}\n\nIf you did not request this, you can ignore this email.`,
-      html: `<p>Use this link to reset your St. Catherine portal password. It expires in 30 minutes:</p><p><a href="${escapeHtml(resetUrl)}">Reset password</a></p><p>If you did not request this, you can ignore this email.</p>`
+    await collection('password_change_requests').insertOne({
+      userId: user._id, email: user.email, name: user.name, role: user.role,
+      status: 'Pending', requestedAt: now
     });
   } catch (error) {
-    console.error('Password reset email delivery failed:', error.message);
-    await collection('password_resets').deleteOne({ userId: user._id, tokenHash });
-    return sendError(res, 'Could not send the reset email. Check the email settings or try again later.', 502);
+    if (error.code !== 11000) throw error;
   }
   res.json({ message: genericMessage });
 }));
-app.post('/api/password/reset', route(async (req, res) => {
-  const token = String(req.body.token || '');
-  const newPassword = String(req.body.newPassword || '');
-  if (!/^[a-f0-9]{64}$/i.test(token)) return sendError(res, 'This reset link is invalid or has expired.', 400);
-  if (newPassword.length < 8) return sendError(res, 'Choose a password with at least 8 characters.');
-  const tokenHash = hash(token);
+app.get('/api/password/requests', auth(['admin']), route(async (req, res) => {
+  res.json(await collection('password_change_requests').find().sort({ requestedAt: -1 }).limit(100).toArray());
+}));
+app.post('/api/password/requests/:id/approve', auth(['admin']), route(async (req, res) => {
+  const id = safeId(req.params.id);
+  const temporaryPassword = String(req.body.temporaryPassword || '');
+  if (!id) return sendError(res, 'Invalid password request id.');
+  if (temporaryPassword.length < 8) return sendError(res, 'Choose a temporary password with at least 8 characters.');
+  const requests = collection('password_change_requests');
+  const request = await requests.findOne({ _id: id, status: 'Pending' });
+  if (!request) return sendError(res, 'This request is no longer pending.', 409);
   const now = new Date();
-  const reset = await collection('password_resets').findOne({ tokenHash, expiresAt: { $gt: now } });
-  if (!reset) return sendError(res, 'This reset link is invalid or has expired.', 400);
-  const claimed = await collection('password_resets').deleteOne({ tokenHash, expiresAt: { $gt: now } });
-  if (!claimed.deletedCount) return sendError(res, 'This reset link is invalid or has expired.', 400);
-  const result = await collection('users').updateOne({ _id: reset.userId }, {
-    $set: { pw: hash(newPassword), passwordChangedAt: now }
+  const claim = await requests.updateOne({ _id: id, status: 'Pending' }, {
+    $set: { status: 'Processing', reviewedBy: req.user.name, reviewedAt: now }
   });
-  if (!result.matchedCount) return sendError(res, 'This reset link is invalid or has expired.', 400);
-  await collection('password_resets').deleteMany({ userId: reset.userId });
-  invalidateUserSessions(reset.userId);
+  if (!claim.matchedCount) return sendError(res, 'This request is already being handled.', 409);
+  try {
+    const updated = await collection('users').updateOne({ _id: request.userId }, {
+      $set: { pw: hash(temporaryPassword), passwordChangedAt: now, temporaryPassword: true }
+    });
+    if (!updated.matchedCount) {
+      await requests.updateOne({ _id: id, status: 'Processing' }, {
+        $set: { status: 'Denied', reviewNote: 'The account no longer exists.' }
+      });
+      return sendError(res, 'The account for this request no longer exists.', 404);
+    }
+    await invalidatePasswordResets(request.userId);
+    invalidateUserSessions(request.userId);
+    await requests.updateOne({ _id: id, status: 'Processing' }, {
+      $set: { status: 'Approved', approvedAt: now }
+    });
+  } catch (error) {
+    await requests.updateOne({ _id: id, status: 'Processing' }, {
+      $set: { status: 'Pending' }, $unset: { reviewedBy: '', reviewedAt: '' }
+    });
+    throw error;
+  }
+  res.json({ ok: true });
+}));
+app.post('/api/password/requests/:id/deny', auth(['admin']), route(async (req, res) => {
+  const id = safeId(req.params.id);
+  if (!id) return sendError(res, 'Invalid password request id.');
+  const now = new Date();
+  const result = await collection('password_change_requests').updateOne({ _id: id, status: 'Pending' }, {
+    $set: { status: 'Denied', reviewedBy: req.user.name, reviewedAt: now,
+      reviewNote: String(req.body.note || '').trim().slice(0, 300) }
+  });
+  if (!result.matchedCount) return sendError(res, 'This request is no longer pending.', 409);
   res.json({ ok: true });
 }));
 app.get('/api/me', auth(), (req, res) => res.json(req.user));
@@ -179,7 +176,9 @@ app.put('/api/password', auth(), route(async (req, res) => {
   if (newPassword.length < 8) return sendError(res, 'Choose a password with at least 8 characters.');
   const account = await collection('users').findOne({ _id: req.user._id, pw: hash(currentPassword) });
   if (!account) return sendError(res, 'Current password is incorrect.', 401);
-  await collection('users').updateOne({ _id: account._id }, { $set: { pw: hash(newPassword), passwordChangedAt: new Date() } });
+  await collection('users').updateOne({ _id: account._id }, {
+    $set: { pw: hash(newPassword), passwordChangedAt: new Date() }, $unset: { temporaryPassword: '' }
+  });
   await invalidatePasswordResets(account._id);
   res.json({ ok: true });
 }));
@@ -758,6 +757,7 @@ async function ensureEnhancements() {
   try { await collection('users').createIndex({ email: 1 }, { unique: true, sparse: true }); } catch (e) { console.warn('User email index not created:', e.message); }
   try { await collection('password_resets').createIndex({ userId: 1 }, { unique: true }); } catch (e) { console.warn('Password reset user index not created:', e.message); }
   try { await collection('password_resets').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch (e) { console.warn('Password reset expiry index not created:', e.message); }
+  try { await collection('password_change_requests').createIndex({ userId: 1 }, { unique: true, partialFilterExpression: { status: 'Pending' } }); } catch (e) { console.warn('Pending password request index not created:', e.message); }
   const required = (await collection('config').findOne({ _id: 'system' })).requiredDocuments || [];
   for (const s of await collection('students').find({ studentId: { $exists: true } }).toArray())
     if (!(await collection('student_documents').countDocuments({ studentId: s.studentId })) && required.length)

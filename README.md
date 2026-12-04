@@ -20,9 +20,9 @@ The example MongoDB URL is `mongodb://127.0.0.1:27017/sccv_academic_system`. The
 
 **Do not share your real `.env` file or commit it to Git.** It may contain a database username, password, or other private settings. `.env.example` contains only safe placeholders; `.gitignore` excludes each person's real `.env` and installed `node_modules/`. The first successful start on a fresh local database seeds demo accounts and sample school data.
 
-### Optional Gmail report-card delivery
+### Gmail report-card delivery
 
-To send report cards to the parent's email saved on a student record, enable 2-Step Verification on the sending Gmail account and create a Google App Password. Configure these values privately in `.env` for local use or in the Render service's **Environment** settings:
+To send report cards to a parent's saved email, enable 2-Step Verification on the sending Gmail account and create a Google App Password. Configure these values privately in `.env` for local use or in the Render service's **Environment** settings:
 
 | Variable | Value |
 | --- | --- |
@@ -32,7 +32,11 @@ To send report cards to the parent's email saved on a student record, enable 2-S
 | `SMTP_PASS` | The Gmail App Password, not the normal account password |
 | `SMTP_FROM` | Optional sender address; defaults to `SMTP_USER` |
 
-Never paste SMTP settings into chat or commit them. Without `SMTP_USER` and `SMTP_PASS`, the send action reports that email delivery is not configured; it does not claim that a message was sent.
+Never paste SMTP settings into chat or commit them. Without `SMTP_USER` and `SMTP_PASS`, report-card email delivery is unavailable.
+
+### Password-change requests
+
+Users who cannot sign in can submit a request from **Forgot password?**. Administrators review requests on the **Administration** page, verify the requester, and may set a temporary password. The administrator must share that password directly with the verified user outside the portal; after signing in, the user should change it on the Dashboard. This approval flow does not require SMTP.
 
 The visible site title is set by the application. The `*.onrender.com` hostname is controlled separately in Render: open the service's **Settings → General → Name** and try `stcatherinecollegeportal`. Render must have that name available; otherwise use a custom domain.
 
@@ -52,7 +56,7 @@ On an empty database, the first startup seeds sections, students, parent/teacher
 - `public/index.html` signs in and stores the local session token in browser storage.
 - `public/dashboard.html` loads live, role-scoped counts, grades, schedules, announcements, and notifications.
 - `public/students.html` registers students, captures student and parent email addresses, and creates or resets the student's login password.
-- `public/admin.html` manages school records, grading weights, teacher assignments, schedule generation, and absence/substitute actions.
+- `public/admin.html` manages school records, password-change requests, grading weights, teacher assignments, schedule generation, and absence/substitute actions.
 - `public/grades.html` uses the locally installed ExcelJS browser library to read Excel `.xlsx` files, previews and validates rows through the API, and supports teacher submission and adviser review/finalization. The first sheet needs `StudentID` and the configured component headings, initially `Quiz`, `Exam`, and `Project`. Select the grading period separately: `Prelim`, `Midterm`, or `Final`.
 - `public/schedule.html` displays each student's/parent's own section schedule and a teacher's own teaching/substitute schedule. Admins can also add classes, generate schedules from assignments, and assign substitutes.
 - `public/reports.html` displays generated report cards and sends them to the saved parent email using the configured Gmail SMTP settings.
