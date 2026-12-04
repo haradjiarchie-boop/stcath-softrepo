@@ -32,6 +32,7 @@ async function load() {
       return;
     }
     const uploads = await api('uploads');
+    const archived = user.role === 'admin' ? await api('uploads/archive') : [];
     let form = '';
     if (user.role === 'teacher') {
       const [assignments, config] = await Promise.all([api('assignments'), api('config')]);
@@ -44,7 +45,8 @@ async function load() {
         <button id="saveUpload" type="button" hidden onclick="saveUpload()">Save upload for review</button></section>`;
     }
     const filterBar = uploads.length ? `<div class="toolbar"><input class="search-box" id="uploadSearch" placeholder="🔍 Search batches (subject, section, teacher...)"></div>` : '';
-    document.getElementById('box').innerHTML = form + filterBar + `<div id="uploadsList">${uploads.length ? uploads.map(renderUpload).join('') : '<div class="card empty">No submissions yet.</div>'}</div>`;
+    const archivePanel = user.role === 'admin' ? `<section class="card"><h2>Grade archive</h2>${archived.length ? archived.map(renderArchived).join('') : '<p class="muted">No archived grade batches.</p>'}</section>` : '';
+    document.getElementById('box').innerHTML = form + filterBar + `<div id="uploadsList">${uploads.length ? uploads.map(renderUpload).join('') : '<div class="card empty">No submissions yet.</div>'}</div>${archivePanel}`;
     
     const searchInput = document.getElementById('uploadSearch');
     if (searchInput) {
@@ -129,7 +131,32 @@ function renderUpload(upload) {
     teacher && upload.status === 'For Correction' ? '<p class="notice">Corrections requested. Upload the corrected Excel file above.</p>' :
       adviser && pending ? `<button onclick="act('${upload._id}','approve')">Approve</button><button class="secondary" onclick="act('${upload._id}','correction')">Request correction</button>` :
         adviser && upload.status === 'Approved' ? `<button onclick="act('${upload._id}','finalize')">Finalize and release</button>` : '';
-  return `<section class="card"><div class="toolbar"><div><h3>${esc(upload.subject)} · ${esc(upload.period)}</h3><div class="muted">${esc(upload.section)} · ${esc(upload.teacherName)} · ${new Date(upload.uploadedAt).toLocaleString()}</div></div>${badge(upload.status)}</div>${actionButtons}<div style="overflow:auto"><table><thead><tr><th>Student ID</th><th>Student</th>${components.map(name => `<th>${esc(name)}</th>`).join('')}<th>Computed</th><th>Remarks</th></tr></thead><tbody>${upload.grades.map(row => `<tr><td>${esc(row.studentId)}</td><td><b>${esc(row.studentName)}</b></td>${components.map(name => `<td>${esc(row.components?.[name])}</td>`).join('')}<td><b>${esc(row.computed)}</b></td><td>${row.computed >= 75 ? badge('Passed') : badge('Failed')}</td></tr>`).join('')}</tbody></table></div></section>`;
+  const archiveButton = user.role === 'admin' ? `<button class="danger" onclick="archiveBatch('${upload._id}')">Archive grades</button>` : '';
+  return `<section class="card"><div class="toolbar"><div><h3>${esc(upload.subject)} · ${esc(upload.period)}</h3><div class="muted">${esc(upload.section)} · ${esc(upload.teacherName)} · ${new Date(upload.uploadedAt).toLocaleString()}</div></div>${badge(upload.status)}</div>${actionButtons}${archiveButton}<div style="overflow:auto"><table><thead><tr><th>Student ID</th><th>Student</th>${components.map(name => `<th>${esc(name)}</th>`).join('')}<th>Computed</th><th>Remarks</th></tr></thead><tbody>${upload.grades.map(row => `<tr><td>${esc(row.studentId)}</td><td><b>${esc(row.studentName)}</b></td>${components.map(name => `<td>${esc(row.components?.[name])}</td>`).join('')}<td><b>${esc(row.computed)}</b></td><td>${row.computed >= 75 ? badge('Passed') : badge('Failed')}</td></tr>`).join('')}</tbody></table></div></section>`;
+}
+
+function dateLabel(value) {
+  return new Date(value).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })
+    .replace(',', '').replace(/\b(am|pm)\b/, marker => marker.toUpperCase());
+}
+function historyHtml(history = []) {
+  return history.length ? `<details><summary>History</summary><ol>${history.map(event =>
+    `<li><b>${event.role ? `${esc(event.role[0].toUpperCase() + event.role.slice(1))}: ${esc(event.action || event.status || 'updated')} by ${esc(event.by || 'Unknown')}` : `${esc(event.by || 'Unknown')}: ${esc(event.action || event.status || 'updated')}`}</b> at ${dateLabel(event.at)}</li>`
+  ).join('')}</ol></details>` : '';
+}
+function renderArchived(upload) {
+  return `<article class="card"><div class="toolbar"><div><h3>${esc(upload.subject)} · ${esc(upload.period)}</h3>
+    <div class="muted">${esc(upload.section)} · ${upload.grades.length} grade rows · Archived by ${esc(upload.archivedBy || 'Unknown')} at ${dateLabel(upload.archivedAt)}</div></div>
+    <button onclick="restoreBatch('${upload._id}')">Restore</button></div>${historyHtml(upload.history)}</article>`;
+}
+async function archiveBatch(id) {
+  if (!confirm('Archive this grade batch and all of its grade rows? It can be restored later.')) return;
+  try { await api('uploads/' + id, 'DELETE'); await load(); }
+  catch (error) { alert(error.error || 'Grades could not be archived.'); }
+}
+async function restoreBatch(id) {
+  try { await api('uploads/' + id + '/restore', 'POST', {}); await load(); }
+  catch (error) { alert(error.error || 'Grades could not be restored.'); }
 }
 
 async function act(id, action) {

@@ -12,7 +12,7 @@ async function load() {
       api('options').catch(() => ({ sections: [] }))
     ]);
     cachedSections = options.sections || [];
-
+    const archived = user.role === 'admin' ? await api('announcements/archive') : [];
     const canPost = ['admin', 'adviser', 'teacher'].includes(user.role);
     const form = canPost ? `
       <section class="card">
@@ -31,23 +31,20 @@ async function load() {
         <button onclick="postAnnouncement()">Publish</button>
         <div id="error" class="err"></div>
       </section>` : '';
-
     const searchBar = announcements.length ? `<div class="toolbar"><input class="search-box" id="announcementSearch" placeholder="🔍 Search announcements..."></div>` : '';
-
-    const list = announcements.length ? `
-      <div id="announcementList">
-        ${announcements.map(item => `
-          <article class="card">
-            <div class="toolbar">
-              <h2>${esc(item.title)}</h2>
-              ${badge(item.targetType === 'all' ? 'Entire school' : `${item.targetType}: ${item.targetValue}`)}
-            </div>
-            <p>${esc(item.content).replaceAll('\n', '<br>')}</p>
-            <small class="muted">${esc(item.author)} · ${new Date(item.at).toLocaleString()}</small>
-          </article>`).join('')}
-      </div>` : '<section class="card empty">No announcements are available for your account.</section>';
-
-    document.getElementById('box').innerHTML = form + searchBar + list;
+    const list = announcements.length ? `<div id="announcementList">${announcements.map(item => `
+      <article class="card">
+        <div class="toolbar"><h2>${esc(item.title)}</h2>${badge(item.targetType === 'all' ? 'Entire school' : `${item.targetType}: ${item.targetValue}`)}</div>
+        <p>${esc(item.content).replaceAll('\n', '<br>')}</p>
+        <small class="muted">${esc(item.author)} · ${dateLabel(item.at)}</small>
+        ${user.role === 'admin' ? `<p><button class="secondary" onclick="editAnnouncement('${item._id}')">Edit</button><button class="danger" onclick="deleteAnnouncement('${item._id}')">Delete</button></p>` : ''}
+        ${historyHtml(item.history)}
+      </article>`).join('')}</div>` : '<section class="card empty">No announcements are available for your account.</section>';
+    const archive = archived.length ? `<section class="card"><h2>Announcement archive</h2>${archived.map(item => `
+      <article class="card"><div class="toolbar"><h3>${esc(item.title)}</h3><button onclick="restoreAnnouncement('${item._id}')">Restore</button></div>
+        <p>${esc(item.content).replaceAll('\n', '<br>')}</p><small class="muted">Deleted by ${esc(item.deletedBy || 'Unknown')} · ${dateLabel(item.deletedAt)}</small>
+        ${historyHtml(item.history)}</article>`).join('')}</section>` : user.role === 'admin' ? '<section class="card"><h2>Announcement archive</h2><p class="muted">No archived announcements.</p></section>' : '';
+    document.getElementById('box').innerHTML = form + searchBar + list + archive;
     if (canPost) toggleAudience();
 
     const searchInput = document.getElementById('announcementSearch');
@@ -62,11 +59,24 @@ async function load() {
   } catch (error) { document.getElementById('box').innerHTML = `<p class="err">${esc(error.error || error.message)}</p>`; }
 }
 
+function dateLabel(value) {
+  return new Date(value).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })
+    .replace(',', '').replace(/\b(am|pm)\b/, marker => marker.toUpperCase());
+}
+function historyHtml(history = []) {
+  if (!history.length) return '';
+  return `<details><summary>Configuration history</summary><ol>${history.map(event => `
+    <li><b>${event.role ? `${esc(event.role[0].toUpperCase() + event.role.slice(1))}: ${esc(event.action)} by ${esc(event.by || 'Unknown')}` : `${esc(event.by || 'Unknown')}: ${esc(event.action)}`}</b> at ${dateLabel(event.at)}
+      ${event.before ? `<div><small>Before:</small><pre>${esc(JSON.stringify(event.before, null, 2))}</pre></div>` : ''}
+      ${event.after ? `<div><small>After:</small><pre>${esc(JSON.stringify(event.after, null, 2))}</pre></div>` : ''}
+    </li>`).join('')}</ol></details>`;
+}
+
 function toggleAudience() {
   const type = document.getElementById('targetType').value;
   const sectionChoices = cachedSections.length
     ? `<select id="targetValue">${cachedSections.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join('')}</select>`
-    : '<input id="targetValue" placeholder="Grade 10 - St. Catherine">';
+    : '<input id="targetValue" placeholder="Grade 10 - Section A">';
 
   const choices = type === 'role'
     ? `<label class="field">Target role<select id="targetValue"><option value="student">Students</option><option value="parent">Parents</option><option value="teacher">Teachers</option><option value="adviser">Advisers</option><option value="admin">Administrators</option></select></label>`
@@ -94,6 +104,26 @@ async function postAnnouncement() {
     alert('Announcement published successfully!');
     await load();
   } catch (error) { document.getElementById('error').textContent = error.error || error.message || 'Announcement could not be posted.'; }
+}
+
+async function editAnnouncement(id) {
+  const item = (await api('announcements')).find(row => row._id === id);
+  if (!item) return;
+  const title = prompt('Announcement title', item.title);
+  if (title === null) return;
+  const content = prompt('Announcement message', item.content);
+  if (content === null) return;
+  try { await api('announcements/' + id, 'PUT', { title, content }); await load(); }
+  catch (error) { alert(error.error || 'Announcement could not be updated.'); }
+}
+async function deleteAnnouncement(id) {
+  if (!confirm('Move this announcement to the archive? Its history and prior content will be kept.')) return;
+  try { await api('announcements/' + id, 'DELETE'); await load(); }
+  catch (error) { alert(error.error || 'Announcement could not be archived.'); }
+}
+async function restoreAnnouncement(id) {
+  try { await api('announcements/' + id + '/restore', 'POST', {}); await load(); }
+  catch (error) { alert(error.error || 'Announcement could not be restored.'); }
 }
 
 load();

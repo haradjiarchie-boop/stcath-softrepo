@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Report cards</title></head>
-<body><nav id="nav"></nav><main><h1 id="title"></h1><p class="subhead">Generated after adviser finalization. Local email actions are recorded in the demo delivery inbox.</p><div id="box"></div></main>
+<body><nav id="nav"></nav><main><h1 id="title"></h1><p class="subhead">Generated after adviser finalization. Staff can send report cards to the parent's saved email address using configured Gmail SMTP.</p><div id="box"></div></main>
 <script src="common.js"></script><script>
 // Report cards are created by grade finalization and scoped to each student/linked parent.
 init('Report cards');
@@ -39,7 +39,7 @@ async function load() {
     let inboxHtml = '';
     if (staff) {
       const deliveries = await api('email-records');
-      inboxHtml = `<section class="card"><h2>Local demo email inbox</h2>${deliveries.length ? `<table><thead><tr><th>Recipient</th><th>Subject</th><th>Mode</th><th>Delivered</th></tr></thead><tbody>${deliveries.map(item => `<tr><td>${esc(item.recipient)}</td><td>${esc(item.subject)}</td><td>${esc(item.mode)}</td><td>${new Date(item.sentAt).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">No report emails have been recorded.</p>'}</section>`;
+      inboxHtml = `<section class="card"><h2>Email delivery history</h2>${deliveries.length ? `<table><thead><tr><th>Recipient</th><th>Subject</th><th>Mode</th><th>Status</th><th>Sent by</th><th>Time</th></tr></thead><tbody>${deliveries.map(item => `<tr><td>${esc(item.recipient)}</td><td>${esc(item.subject)}</td><td>${esc(item.mode)}</td><td>${badge(item.status || 'Sent')}</td><td>${esc(item.sentBy || '')}</td><td>${new Date(item.sentAt).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">No report emails have been recorded.</p>'}</section>`;
     }
 
     document.getElementById('box').innerHTML = searchBar + `<div id="reportsContainer">${reportCardsHtml}</div>` + inboxHtml;
@@ -57,8 +57,8 @@ async function load() {
 }
 
 async function sendReport(id) {
-  if (!confirm('Deliver this report to the linked parent in the local demo inbox?')) return;
-  try { const result = await api(`reports/${id}/email`, 'POST', {}); alert(`Recorded local delivery to ${result.delivery.recipient}.`); await load(); }
+  if (!confirm('Send this report card to the parent email saved on the student record?')) return;
+  try { const result = await api(`reports/${id}/email`, 'POST', {}); alert(`Report card sent to ${result.delivery.recipient}.`); await load(); }
   catch (error) { alert(error.error || error.message || 'Could not record delivery.'); }
 }
 

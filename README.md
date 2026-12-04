@@ -20,6 +20,22 @@ The example MongoDB URL is `mongodb://127.0.0.1:27017/sccv_academic_system`. The
 
 **Do not share your real `.env` file or commit it to Git.** It may contain a database username, password, or other private settings. `.env.example` contains only safe placeholders; `.gitignore` excludes each person's real `.env` and installed `node_modules/`. The first successful start on a fresh local database seeds demo accounts and sample school data.
 
+### Optional Gmail report-card delivery
+
+To send report cards to the parent's email saved on a student record, enable 2-Step Verification on the sending Gmail account and create a Google App Password. Configure these values privately in `.env` for local use or in the Render service's **Environment** settings:
+
+| Variable | Value |
+| --- | --- |
+| `SMTP_HOST` | `smtp.gmail.com` |
+| `SMTP_PORT` | `465` |
+| `SMTP_USER` | The sending Gmail address |
+| `SMTP_PASS` | The Gmail App Password, not the normal account password |
+| `SMTP_FROM` | Optional sender address; defaults to `SMTP_USER` |
+
+Never paste SMTP settings into chat or commit them. Without `SMTP_USER` and `SMTP_PASS`, the send action reports that email delivery is not configured; it does not claim that a message was sent.
+
+The visible site title is set by the application. The `*.onrender.com` hostname is controlled separately in Render: open the service's **Settings → General → Name** and try `stcatherinecollegeportal`. Render must have that name available; otherwise use a custom domain.
+
 On an empty database, the first startup seeds sections, students, parent/teacher/admin accounts, subjects, rooms, assignments, a sample announcement, formula configuration, a working weekly schedule, one absent and several present classes, pending/finalized grade samples, and digital report cards. Every demo account uses `pass123`:
 
 | Role | Email |
@@ -35,11 +51,12 @@ On an empty database, the first startup seeds sections, students, parent/teacher
 
 - `public/index.html` signs in and stores the local session token in browser storage.
 - `public/dashboard.html` loads live, role-scoped counts, grades, schedules, announcements, and notifications.
-- `public/admin.html` manages users and school records, grading weights, teacher assignments, schedule generation, and absence/substitute actions.
+- `public/students.html` registers students, captures student and parent email addresses, and creates or resets the student's login password.
+- `public/admin.html` manages school records, grading weights, teacher assignments, schedule generation, and absence/substitute actions.
 - `public/grades.html` uses the locally installed ExcelJS browser library to read Excel `.xlsx` files, previews and validates rows through the API, and supports teacher submission and adviser review/finalization. The first sheet needs `StudentID` and the configured component headings, initially `Quiz`, `Exam`, and `Project`. Select the grading period separately: `Prelim`, `Midterm`, or `Final`.
 - `public/schedule.html` displays each student's/parent's own section schedule and a teacher's own teaching/substitute schedule. Admins can also add classes, generate schedules from assignments, and assign substitutes.
-- `public/reports.html` displays generated report cards. Admin/adviser email actions write to MongoDB's local demo email inbox (`email_records`) instead of requiring external credentials.
-- `public/announcements.html` supports school-wide, role, section, and individual-user targeting.
+- `public/reports.html` displays generated report cards and sends them to the saved parent email using the configured Gmail SMTP settings.
+- `public/announcements.html` supports school-wide, role, section, and individual-user targeting, with administrator edit/delete history and restoration from the archive.
 - `public/requests.html` lets students/parents request documents and staff update request statuses.
 - `app.js` contains the MongoDB connection, first-run seed, role checks, data validation, grade calculation, scheduling/conflict checks, substitutions, CRUD APIs, and report/email records. `server.js` is the compatibility entry point.
 - `public/common.js` contains shared navigation, API requests, responsive styles, and HTML escaping.
@@ -65,7 +82,7 @@ Think of this website like a school office:
 | `public/grades.html` | The grade workflow. Teachers load an Excel file and preview it; the server checks it, calculates weighted grades, and staff review, approve, and release the results. |
 | `public/schedule.html` | Shows role-appropriate classes. Administrators can add or generate schedules; authorized staff can request substitute coverage. |
 | `public/announcements.html` | Shows notices intended for the signed-in person and lets permitted staff post notices to selected audiences. |
-| `public/reports.html` | Shows report cards made from finalized grades. Its email button records a simulated delivery in MongoDB; it does not send a real email. |
+| `public/reports.html` | Shows report cards made from finalized grades and sends email to the saved parent address when Gmail SMTP is configured. |
 | `public/requests.html` | Lets students and parents request documents and lets staff update each request's status. |
 | `public/common.js` | Shared browser helpers: page styling, the signed-in user, the `/api/` request helper, safe text display, the menu, and sign-out. |
 | `.env` | Private local settings such as the database address and port. Keep real credentials private; do not paste them into messages or publish them. |
@@ -83,7 +100,8 @@ JSON files such as `package.json` and `package-lock.json` do not support comment
 - **Grades:** A teacher's spreadsheet is previewed in the browser, then sent to the backend. The backend checks that the student belongs to the selected class, verifies every score, applies the configured component weights, and stores the submission. The adviser can request a correction or approve it; finalizing publishes the grades and creates report cards.
 - **Schedules:** The backend checks whether a proposed class overlaps an existing class for the same room, teacher, or section. Automatic generation chooses available days and time slots. Substitute assignment looks for an available teacher and records notifications.
 - **Announcements and requests:** Notices can target the whole school or a role, section, or account. Students and parents can submit document requests; authorized staff can update their progress.
-- **Reports and email demo:** Reports use released grades. The send action creates an email record in the local demo inbox, rather than contacting an email service.
+- **Reports and email:** Reports use released grades. The send action contacts Gmail SMTP and records success or failure in MongoDB. Configure SMTP credentials privately; a missing or invalid configuration is surfaced rather than shown as a successful send.
+- **Archives:** Administrators can archive grade batches or announcements, inspect who changed them and when, and restore archived records. Announcement edit history keeps the previous and updated content.
 - **Startup and sample data:** The backend loads `.env`, connects to MongoDB, and seeds demo data only if the database has no users. The website begins listening after the database connection succeeds.
 
 ### A few bits of code syntax, in plain language

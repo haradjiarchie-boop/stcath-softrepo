@@ -6,6 +6,7 @@ const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
 const { MongoClient, ObjectId } = require('mongodb');
+const nodemailer = require('nodemailer');
 
 const app = express();
 // `const` means these references are set once; `process.env` reads settings supplied at startup.
@@ -28,6 +29,7 @@ app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.ht
 const collection = name => db.collection(name);
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 const sendError = (res, error, status = 400) => res.status(status).json({ error });
+const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const route = handler => (req, res) => Promise.resolve(handler(req, res)).catch(error => {
   console.error(error);
   res.status(500).json({ error: 'The request could not be completed.' });
@@ -82,6 +84,15 @@ app.post('/api/logout', auth(), (req, res) => {
   if (token) sessions.delete(token);
   res.json({ ok: true });
 });
+app.put('/api/password', auth(), route(async (req, res) => {
+  const currentPassword = String(req.body.currentPassword || '');
+  const newPassword = String(req.body.newPassword || '');
+  if (newPassword.length < 8) return sendError(res, 'Choose a password with at least 8 characters.');
+  const account = await collection('users').findOne({ _id: req.user._id, pw: hash(currentPassword) });
+  if (!account) return sendError(res, 'Current password is incorrect.', 401);
+  await collection('users').updateOne({ _id: account._id }, { $set: { pw: hash(newPassword), passwordChangedAt: new Date() } });
+  res.json({ ok: true });
+}));
 
 app.get('/api/options', auth(), route(async (req, res) => {
   const [sections, subjects, teachers, rooms, students] = await Promise.all([
@@ -100,8 +111,8 @@ app.get('/api/options', auth(), route(async (req, res) => {
 app.get('/api/stats', auth(), route(async (req, res) => {
   const role = req.user.role;
   const section = req.user.section;
-  const uploadsFilter = role === 'teacher' ? { teacherEmail: req.user.email }
-    : ['adviser', 'student'].includes(role) ? { section } : role === 'parent' ? { _id: { $exists: false } } : {};
+  const uploadsFilter = { archivedAt: { $exists: false }, ...(role === 'teacher' ? { teacherEmail: req.user.email }
+    : ['adviser', 'student'].includes(role) ? { section } : role === 'parent' ? { _id: { $exists: false } } : {}) };
   const uploads = await collection('uploads').find(uploadsFilter).sort({ uploadedAt: -1 }).limit(20).toArray();
   const noteTargets = [{ to: req.user.email }, { role }, { target: 'all' }];
   if (section) noteTargets.push({ section });
@@ -175,10 +186,46 @@ app.post('/api/uploads', auth(['teacher']), route(async (req, res) => {
 }));
 
 app.get('/api/uploads', auth(['admin', 'adviser', 'teacher']), route(async (req, res) => {
-  const filter = req.user.role === 'teacher' ? { teacherEmail: req.user.email } : req.user.role === 'adviser' ? { section: req.user.section } : {};
+  const filter = { archivedAt: { $exists: false }, ...(req.user.role === 'teacher' ? { teacherEmail: req.user.email } : req.user.role === 'adviser' ? { section: req.user.section } : {}) };
   const uploads = await collection('uploads').find(filter).sort({ uploadedAt: -1 }).toArray();
+  for (const upload of uploads) upload.grades = await collection('grades').find({ uploadId: String(upload._id), archivedAt: { $exists: false } }).toArray();
+  res.json(uploads);
+}));
+app.get('/api/uploads/archive', auth(['admin']), route(async (req, res) => {
+  const uploads = await collection('uploads').find({ archivedAt: { $exists: true } }).sort({ archivedAt: -1 }).toArray();
   for (const upload of uploads) upload.grades = await collection('grades').find({ uploadId: String(upload._id) }).toArray();
   res.json(uploads);
+}));
+app.delete('/api/uploads/:id', auth(['admin']), route(async (req, res) => {
+  const id = safeId(req.params.id), upload = id && await collection('uploads').findOne({ _id: id, archivedAt: { $exists: false } });
+  if (!upload) return sendError(res, 'Active grade batch not found.', 404);
+  const at = new Date(), gradeKeys = await collection('grades').find({ uploadId: String(id) }).project({ studentId: 1, period: 1 }).toArray();
+  await collection('uploads').updateOne({ _id: id }, {
+    $set: { archivedAt: at, archivedBy: req.user.name },
+    $push: { history: { at, by: req.user.name, role: req.user.role, action: 'Archived grade batch' } }
+  });
+  await collection('grades').updateMany({ uploadId: String(id) }, { $set: { archivedAt: at, archivedBy: req.user.name } });
+  for (const grade of gradeKeys) await collection('report_cards').updateOne(
+    { studentId: grade.studentId, period: grade.period },
+    { $set: { emailStatus: 'Not sent' }, $unset: { emailedAt: '', emailAttemptedAt: '' } }
+  );
+  res.json({ ok: true });
+}));
+app.post('/api/uploads/:id/restore', auth(['admin']), route(async (req, res) => {
+  const id = safeId(req.params.id), upload = id && await collection('uploads').findOne({ _id: id, archivedAt: { $exists: true } });
+  if (!upload) return sendError(res, 'Archived grade batch not found.', 404);
+  const at = new Date();
+  await collection('uploads').updateOne({ _id: id }, {
+    $unset: { archivedAt: '', archivedBy: '' },
+    $push: { history: { at, by: req.user.name, role: req.user.role, action: 'Restored grade batch' } }
+  });
+  const gradeKeys = await collection('grades').find({ uploadId: String(id) }).project({ studentId: 1, period: 1 }).toArray();
+  await collection('grades').updateMany({ uploadId: String(id) }, { $unset: { archivedAt: '', archivedBy: '' } });
+  for (const grade of gradeKeys) await collection('report_cards').updateOne(
+    { studentId: grade.studentId, period: grade.period },
+    { $set: { emailStatus: 'Not sent' }, $unset: { emailedAt: '', emailAttemptedAt: '' } }
+  );
+  res.json({ ok: true });
 }));
 app.get('/api/assignments', auth(['admin', 'teacher']), route(async (req, res) => {
   const filter = req.user.role === 'teacher' ? { teacherEmail: req.user.email } : {};
@@ -188,7 +235,7 @@ app.get('/api/assignments', auth(['admin', 'teacher']), route(async (req, res) =
 app.put('/api/uploads/:id/:action', auth(), route(async (req, res) => {
   const id = safeId(req.params.id);
   if (!id) return sendError(res, 'Invalid upload id.');
-  const upload = await collection('uploads').findOne({ _id: id });
+  const upload = await collection('uploads').findOne({ _id: id, archivedAt: { $exists: false } });
   if (!upload) return sendError(res, 'Upload not found.', 404);
   if ((req.user.role === 'teacher' && upload.teacherEmail !== req.user.email) || (req.user.role === 'adviser' && upload.section !== req.user.section))
     return sendError(res, 'This upload is outside your assigned records.', 403);
@@ -217,14 +264,13 @@ app.put('/api/uploads/:id/:action', auth(), route(async (req, res) => {
 
 async function getGrades(user) {
   const ids = user.role === 'student' ? [user.studentId] : user.role === 'parent' ? user.children || [] : null;
-  const filter = ids ? { studentId: { $in: ids }, status: 'Finalized' }
-    : user.role === 'teacher' ? { teacherEmail: user.email } : user.role === 'adviser' ? { section: user.section } : {};
+  const filter = { archivedAt: { $exists: false }, ...(ids ? { studentId: { $in: ids }, status: 'Finalized' }
+    : user.role === 'teacher' ? { teacherEmail: user.email } : user.role === 'adviser' ? { section: user.section } : {}) };
   return collection('grades').find(filter).sort({ period: 1, subject: 1 }).toArray();
 }
 app.get('/api/grades', auth(), route(async (req, res) => res.json(await getGrades(req.user))));
 
-// ---------- Reports and local demo email delivery ----------
-// Finalized grades appear on reports. "Email" is intentionally recorded in MongoDB's demo inbox.
+// ---------- Reports and email delivery ----------
 app.get('/api/reports', auth(), route(async (req, res) => {
   let filter = {};
   if (req.user.role === 'student') filter.studentId = req.user.studentId;
@@ -232,19 +278,52 @@ app.get('/api/reports', auth(), route(async (req, res) => {
   if (req.user.role === 'adviser') filter.section = req.user.section;
   if (req.user.role === 'teacher') return sendError(res, 'Report cards are not available for this role.', 403);
   const reports = await collection('report_cards').find(filter).sort({ generatedAt: -1 }).toArray();
-  for (const report of reports) report.grades = await collection('grades').find({ studentId: report.studentId, period: report.period, status: 'Finalized' }).toArray();
-  res.json(reports);
+  for (const report of reports) report.grades = await collection('grades').find({
+    studentId: report.studentId, period: report.period, status: 'Finalized', archivedAt: { $exists: false }
+  }).toArray();
+  res.json(reports.filter(report => report.grades.length));
 }));
 app.post('/api/reports/:id/email', auth(['admin', 'adviser']), route(async (req, res) => {
   const id = safeId(req.params.id);
   if (!id) return sendError(res, 'Invalid report id.');
   const report = await collection('report_cards').findOne({ _id: id });
   if (!report) return sendError(res, 'Report card not found.', 404);
+  if (req.user.role === 'adviser' && report.section !== req.user.section)
+    return sendError(res, 'This report card is outside your assigned section.', 403);
   const student = await collection('students').findOne({ studentId: report.studentId });
-  const email = { reportId: String(id), studentId: report.studentId, recipient: student?.parentEmail || student?.email || 'demo-recipient@local.test',
-    subject: `${report.period} report card - ${report.studentName}`, mode: 'Local demo inbox', sentAt: new Date() };
-  await collection('email_records').insertOne(email);
-  await collection('report_cards').updateOne({ _id: id }, { $set: { emailStatus: 'Delivered to local demo inbox', emailedAt: email.sentAt } });
+  if (!student?.parentEmail) return sendError(res, 'Add a parent email to this student record before sending a report card.', 422);
+  const smtpUser = process.env.SMTP_USER, smtpPass = process.env.SMTP_PASS;
+  if (!smtpUser || !smtpPass) return sendError(res, 'Gmail delivery is not configured. Add SMTP_USER and SMTP_PASS in the hosting environment.', 503);
+  const grades = await collection('grades').find({
+    studentId: report.studentId, period: report.period, status: 'Finalized', archivedAt: { $exists: false }
+  }).toArray();
+  if (!grades.length) return sendError(res, 'This report card has no active finalized grades to send.', 409);
+  const subject = `${report.period} report card - ${report.studentName}`;
+  const rows = grades.map(grade => `<tr><td>${escapeHtml(grade.subject)}</td><td>${escapeHtml(grade.teacherName)}</td>
+    <td>${Object.entries(grade.components || {}).map(([name, value]) => `${escapeHtml(name)}: ${escapeHtml(value)}`).join('<br>')}</td>
+    <td>${escapeHtml(grade.final)}</td><td>${grade.final >= 75 ? 'Passed' : 'Failed'}</td></tr>`).join('');
+  const port = Number(process.env.SMTP_PORT || 465);
+  const transport = nodemailer.createTransport({
+    host: process.env.SMTP_HOST || 'smtp.gmail.com', port, secure: port === 465,
+    auth: { user: smtpUser, pass: smtpPass.replace(/\s/g, '') }
+  });
+  const email = { reportId: String(id), studentId: report.studentId, recipient: student.parentEmail,
+    subject, mode: 'Gmail SMTP', sentBy: req.user.name, sentAt: new Date() };
+  try {
+    await transport.sendMail({
+      from: process.env.SMTP_FROM || smtpUser, to: student.parentEmail, subject,
+      text: `${report.studentName} · ${report.period}\nStudent ID: ${report.studentId}\n\n${grades.map(grade => `${grade.subject} · ${grade.teacherName}\n${Object.entries(grade.components || {}).map(([name, value]) => `${name}: ${value}`).join(', ')}\nFinal: ${grade.final} (${grade.final >= 75 ? 'Passed' : 'Failed'})`).join('\n\n')}`,
+      html: `<h2>${escapeHtml(report.studentName)} · ${escapeHtml(report.period)}</h2><p>Student ID: ${escapeHtml(report.studentId)} · ${escapeHtml(report.section)}</p><table><thead><tr><th>Subject</th><th>Teacher</th><th>Components</th><th>Final grade</th><th>Remarks</th></tr></thead><tbody>${rows}</tbody></table>`
+    });
+  } catch (error) {
+    console.error('Gmail report delivery failed:', error.message);
+    await collection('email_records').insertOne({ ...email, status: 'Failed', failure: 'SMTP delivery failed.' });
+    await collection('report_cards').updateOne({ _id: id }, { $set: { emailStatus: 'Failed', emailAttemptedAt: email.sentAt } });
+    return sendError(res, 'Gmail delivery failed. Check the SMTP settings and Gmail app password in the hosting environment.', 502);
+  }
+  await collection('email_records').insertOne({ ...email, status: 'Sent' });
+  await collection('report_cards').updateOne({ _id: id }, { $set: { emailStatus: 'Sent to parent email', emailedAt: email.sentAt } });
+  await collection('notifications').insertOne({ to: student.parentEmail, message: `${report.period} report card for ${report.studentName} was emailed.`, at: email.sentAt });
   res.json({ ok: true, delivery: email });
 }));
 app.get('/api/email-records', auth(['admin', 'adviser']), route(async (req, res) => res.json(await collection('email_records').find().sort({ sentAt: -1 }).limit(30).toArray())));
@@ -254,7 +333,7 @@ app.get('/api/email-records', auth(['admin', 'adviser']), route(async (req, res)
 // and staff update those requests.
 async function visibleAnnouncements(user) {
   const sections = user.role === 'parent' ? await collection('students').distinct('section', { studentId: { $in: user.children || [] } }) : [user.section].filter(Boolean);
-  const query = user.role === 'admin' ? {} : { $or: [
+  const query = user.role === 'admin' ? { deletedAt: { $exists: false } } : { deletedAt: { $exists: false }, $or: [
     { targetType: 'all' }, { targetType: 'role', targetValue: user.role },
     ...(sections.length ? [{ targetType: 'section', targetValue: { $in: sections } }] : []),
     { targetType: 'user', targetValue: user.email }
@@ -265,7 +344,45 @@ app.get('/api/announcements', auth(), route(async (req, res) => res.json(await v
 app.post('/api/announcements', auth(['admin', 'adviser', 'teacher']), route(async (req, res) => {
   const { title, content, targetType = 'all', targetValue = '' } = req.body;
   if (!title?.trim() || !content?.trim() || !['all', 'role', 'section', 'user'].includes(targetType)) return sendError(res, 'Enter a title, message, and valid audience.');
-  await collection('announcements').insertOne({ title: title.trim(), content: content.trim(), targetType, targetValue, author: req.user.name, at: new Date() });
+  const at = new Date();
+  await collection('announcements').insertOne({ title: title.trim(), content: content.trim(), targetType, targetValue: String(targetValue || '').trim(),
+    author: req.user.name, at, history: [{ action: 'created', by: req.user.name, role: req.user.role, at }] });
+  res.json({ ok: true });
+}));
+app.get('/api/announcements/archive', auth(['admin']), route(async (req, res) => {
+  res.json(await collection('announcements').find({ deletedAt: { $exists: true } }).sort({ deletedAt: -1 }).toArray());
+}));
+app.put('/api/announcements/:id', auth(['admin']), route(async (req, res) => {
+  const id = safeId(req.params.id), announcement = id && await collection('announcements').findOne({ _id: id, deletedAt: { $exists: false } });
+  if (!announcement) return sendError(res, 'Announcement not found.', 404);
+  const title = String(req.body.title || '').trim(), content = String(req.body.content || '').trim();
+  if (!title || !content) return sendError(res, 'Enter both a title and message content.');
+  const at = new Date(), before = { title: announcement.title, content: announcement.content, targetType: announcement.targetType, targetValue: announcement.targetValue };
+  const after = { ...before, title, content };
+  await collection('announcements').updateOne({ _id: id }, {
+    $set: { title, content, editedAt: at },
+    $push: { history: { action: 'edited', by: req.user.name, role: req.user.role, at, before, after } }
+  });
+  res.json({ ok: true });
+}));
+app.delete('/api/announcements/:id', auth(['admin']), route(async (req, res) => {
+  const id = safeId(req.params.id), announcement = id && await collection('announcements').findOne({ _id: id, deletedAt: { $exists: false } });
+  if (!announcement) return sendError(res, 'Announcement not found.', 404);
+  const at = new Date(), snapshot = { title: announcement.title, content: announcement.content, targetType: announcement.targetType, targetValue: announcement.targetValue };
+  await collection('announcements').updateOne({ _id: id }, {
+    $set: { deletedAt: at, deletedBy: req.user.name },
+    $push: { history: { action: 'deleted', by: req.user.name, role: req.user.role, at, before: snapshot } }
+  });
+  res.json({ ok: true });
+}));
+app.post('/api/announcements/:id/restore', auth(['admin']), route(async (req, res) => {
+  const id = safeId(req.params.id), announcement = id && await collection('announcements').findOne({ _id: id, deletedAt: { $exists: true } });
+  if (!announcement) return sendError(res, 'Archived announcement not found.', 404);
+  const at = new Date();
+  await collection('announcements').updateOne({ _id: id }, {
+    $unset: { deletedAt: '', deletedBy: '' },
+    $push: { history: { action: 'restored', by: req.user.name, role: req.user.role, at } }
+  });
   res.json({ ok: true });
 }));
 app.get('/api/notifications', auth(), route(async (req, res) => {
@@ -327,7 +444,15 @@ async function nextStudentId() {
 async function validateStudent(b, selfId) {
   const cfg = await collection('config').findOne({ _id: 'system' }) || {}, d = {};
   for (const k of ['name', 'address', 'guardianName', 'guardianMobile', 'contactNumber', 'gradeLevel', 'section', 'strand']) d[k] = String(b[k] ?? '').trim();
+  d.email = String(b.email || '').trim().toLowerCase();
+  d.parentEmail = String(b.parentEmail || '').trim().toLowerCase();
   if (!d.name || !d.address || !d.guardianName) return { error: 'Name, address and guardian name are required.' };
+  const validEmail = value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+  if (!validEmail(d.email) || !validEmail(d.parentEmail)) return { error: 'Enter valid student and parent email addresses.' };
+  const me = selfId && await collection('students').findOne({ _id: selfId });
+  const matchingAccount = await collection('users').findOne({ email: d.email });
+  if (matchingAccount && (!me || matchingAccount.role !== 'student' || matchingAccount.studentId !== me.studentId))
+    return { error: 'That student email is already used by another account.' };
   if (!/^\d{4}-\d{2}-\d{2}$/.test(b.birthdate || '') || isNaN(new Date(b.birthdate)) || new Date(b.birthdate) > new Date()) return { error: 'Enter a valid birthdate that is not in the future.' };
   const age = calcAge(b.birthdate); if (age < 3 || age > 40) return { error: 'That birthdate gives an unrealistic student age.' };
   const mobile = /^(09|\+639)\d{9}$/;
@@ -336,7 +461,6 @@ async function validateStudent(b, selfId) {
   if (lvl && lvl.active === false) return { error: 'That grade level is inactive.' };
   const sec = await collection('sections').findOne({ name: d.section });
   if (!sec || sec.active === false || sec.gradeLevel !== d.gradeLevel) return { error: 'Choose an active section that belongs to the selected grade level.' };
-  const me = selfId && await collection('students').findOne({ _id: selfId });
   if ((!me || me.section !== d.section) && await collection('students').countDocuments({ section: d.section }) >= (sec.capacity || 40))   // new student or transfer needs room
     return { error: `${sec.sectionName || sec.name} is full. Choose another section or ask the administrator to add one.` };
   const shs = (cfg.shsLevels || []).includes(d.gradeLevel);
@@ -352,25 +476,49 @@ app.get('/api/students', auth(['admin', 'adviser']), route(async (req, res) => {
   res.json((await collection('students').find(filter).sort({ studentId: 1 }).toArray()).map(s => ({ ...s, age: s.birthdate ? calcAge(s.birthdate) : null })));
 }));
 app.post('/api/students', auth(['admin']), route(async (req, res) => {
+  const password = String(req.body.password || '');
+  if (password.length < 8) return sendError(res, 'Create a student password with at least 8 characters.');
   const v = await validateStudent(req.body); if (v.error) return sendError(res, v.error);
   const cfg = await collection('config').findOne({ _id: 'system' });
   for (let tries = 0; tries < 5; tries++) {                  // retry only if the unique index reports a clash
     const studentId = await nextStudentId();
     try {
       await collection('students').insertOne({ ...v.data, studentId, createdAt: new Date() });
+      await collection('users').insertOne({ name: v.data.name, email: v.data.email, role: 'student', studentId, section: v.data.section, pw: hash(password) });
       const sec = await collection('sections').findOne({ name: v.data.section });   // two simultaneous sign-ups must not overfill a section
-      if (await collection('students').countDocuments({ section: v.data.section }) > (sec.capacity || 40)) { await collection('students').deleteOne({ studentId }); return sendError(res, 'That section just became full. Choose another section.'); }
+      if (await collection('students').countDocuments({ section: v.data.section }) > (sec.capacity || 40)) {
+        await collection('users').deleteOne({ studentId, role: 'student' });
+        await collection('students').deleteOne({ studentId });
+        return sendError(res, 'That section just became full. Choose another section.');
+      }
       await collection('student_documents').insertMany((cfg.requiredDocuments || []).map(n => newDoc(studentId, n, 'System (registration)')));
       return res.json({ ok: true, studentId });
-    } catch (e) { if (e.code !== 11000) throw e; }
+    } catch (e) {
+      await collection('users').deleteOne({ studentId, role: 'student' });
+      await collection('students').deleteOne({ studentId });
+      await collection('student_documents').deleteMany({ studentId });
+      if (e.code !== 11000) throw e;
+      if (e.keyPattern?.email) return sendError(res, 'That student email is already registered.', 409);
+    }
   }
   sendError(res, 'Could not generate a unique Student ID. Please try again.', 500);
 }));
 app.put('/api/students/:studentId', auth(['admin']), route(async (req, res) => {
   const old = await collection('students').findOne({ studentId: req.params.studentId });
   if (!old) return sendError(res, 'Student not found.', 404);
+  const password = String(req.body.password || '');
+  if (password && password.length < 8) return sendError(res, 'A new student password must have at least 8 characters.');
   const v = await validateStudent(req.body, old._id); if (v.error) return sendError(res, v.error);
+  const account = await collection('users').findOne({ role: 'student', studentId: old.studentId });
+  if (!account && !password) return sendError(res, 'Set a password to create this student login account.');
   await collection('students').updateOne({ _id: old._id }, { $set: { ...v.data, updatedAt: new Date() } });   // Student ID is never edited
+  if (account) {
+    const update = { name: v.data.name, email: v.data.email, section: v.data.section };
+    if (password) update.pw = hash(password);
+    await collection('users').updateOne({ _id: account._id }, { $set: update });
+  } else {
+    await collection('users').insertOne({ name: v.data.name, email: v.data.email, role: 'student', studentId: old.studentId, section: v.data.section, pw: hash(password) });
+  }
   await collection('grades').updateMany({ studentId: old.studentId }, { $set: { studentName: v.data.name } });
   res.json({ ok: true });
 }));
@@ -521,6 +669,7 @@ async function ensureEnhancements() {
     if (s) await collection('teachers').updateOne({ _id: t._id }, { $set: { gradeLevel: s.gradeLevel } });
   }
   try { await collection('students').createIndex({ studentId: 1 }, { unique: true }); } catch (e) { console.warn('Student ID index not created:', e.message); }
+  try { await collection('users').createIndex({ email: 1 }, { unique: true, sparse: true }); } catch (e) { console.warn('User email index not created:', e.message); }
   const required = (await collection('config').findOne({ _id: 'system' })).requiredDocuments || [];
   for (const s of await collection('students').find({ studentId: { $exists: true } }).toArray())
     if (!(await collection('student_documents').countDocuments({ studentId: s.studentId })) && required.length)
@@ -540,6 +689,25 @@ async function ensureEnhancements() {
       if (!(await collection('sections').findOne({ name }))) await collection('sections').insertOne({ name, sectionName, gradeLevel: g.name, capacity: 40, active: true, createdAt: new Date() });
     }
     await collection('config').updateOne({ _id: 'system' }, { $set: { defaultSectionsCreated: true } });
+  }
+  const legacySection = await collection('sections').findOne({ name: 'Grade 10 - St. Catherine' });
+  if (legacySection) {
+    let letter = 'E', replacement;
+    while (letter <= 'Z') {
+      const name = `Grade 10 - Section ${letter}`;
+      if (!(await collection('sections').findOne({ name }))) {
+        replacement = { name, sectionName: `Section ${letter}` };
+        break;
+      }
+      letter = String.fromCharCode(letter.charCodeAt(0) + 1);
+    }
+    if (replacement) {
+      await collection('sections').updateOne({ _id: legacySection._id }, { $set: replacement });
+      for (const name of ['students', 'teacher_assignments', 'schedules', 'users', 'uploads', 'grades', 'report_cards', 'notifications'])
+        await collection(name).updateMany({ section: legacySection.name }, { $set: { section: replacement.name } });
+      await collection('users').updateMany({ childSection: legacySection.name }, { $set: { childSection: replacement.name } });
+      await collection('announcements').updateMany({ targetType: 'section', targetValue: legacySection.name }, { $set: { targetValue: replacement.name } });
+    }
   }
 }
 
@@ -689,7 +857,10 @@ app.delete('/api/manage/:entity/:id', auth(['admin']), route(async (req, res) =>
   const blocked = await dependents(name, item);
   if (blocked) return sendError(res, blocked, 409);
   await collection(name).deleteOne({ _id: id });
-  if (name === 'students') await collection('student_documents').deleteMany({ studentId: item.studentId });
+  if (name === 'students') {
+    await collection('student_documents').deleteMany({ studentId: item.studentId });
+    await collection('users').deleteMany({ role: 'student', studentId: item.studentId });
+  }
   res.json({ ok: true });
 }));
 app.get('/api/config', auth(), route(async (req, res) => res.json(await collection('config').findOne({ _id: 'system' }))));
@@ -719,36 +890,36 @@ async function seed() {
   const commonPassword = hash('pass123');
   const users = [
     { name: 'School Administrator', email: 'admin@sccvalenzuela.edu.ph', role: 'admin' },
-    { name: 'Maria Santos', email: 'adviser@sccvalenzuela.edu.ph', role: 'adviser', section: 'Grade 10 - St. Catherine' },
+    { name: 'Maria Santos', email: 'adviser@sccvalenzuela.edu.ph', role: 'adviser', section: 'Grade 10 - Section A' },
     { name: 'Ramon Reyes', email: 'reyes@sccvalenzuela.edu.ph', role: 'teacher', subjects: ['Mathematics', 'Science'] },
     { name: 'Liza Cruz', email: 'cruz@sccvalenzuela.edu.ph', role: 'teacher', subjects: ['English', 'Filipino'] },
     { name: 'Paolo Mendoza', email: 'mendoza@sccvalenzuela.edu.ph', role: 'teacher', subjects: ['Science', 'Mathematics'] },
-    { name: 'Juan Dela Cruz', email: 'juan@sccvalenzuela.edu.ph', role: 'student', studentId: 'SCC-2026-001', section: 'Grade 10 - St. Catherine' },
-    { name: 'Ana Lopez', email: 'ana@sccvalenzuela.edu.ph', role: 'student', studentId: 'SCC-2026-002', section: 'Grade 10 - St. Catherine' },
-    { name: 'Teresa Dela Cruz', email: 'parent@sccvalenzuela.edu.ph', role: 'parent', children: ['SCC-2026-001'], childSection: 'Grade 10 - St. Catherine' }
+    { name: 'Juan Dela Cruz', email: 'juan@sccvalenzuela.edu.ph', role: 'student', studentId: 'SCC-2026-001', section: 'Grade 10 - Section A' },
+    { name: 'Ana Lopez', email: 'ana@sccvalenzuela.edu.ph', role: 'student', studentId: 'SCC-2026-002', section: 'Grade 10 - Section A' },
+    { name: 'Teresa Dela Cruz', email: 'parent@sccvalenzuela.edu.ph', role: 'parent', children: ['SCC-2026-001'], childSection: 'Grade 10 - Section A' }
   ].map(user => ({ ...user, pw: commonPassword }));
   await collection('users').insertMany(users);
   await collection('students').insertMany([
-    { studentId: 'SCC-2026-001', name: 'Juan Dela Cruz', email: 'juan@sccvalenzuela.edu.ph', section: 'Grade 10 - St. Catherine', parentEmail: 'parent@sccvalenzuela.edu.ph' },
-    { studentId: 'SCC-2026-002', name: 'Ana Lopez', email: 'ana@sccvalenzuela.edu.ph', section: 'Grade 10 - St. Catherine', parentEmail: 'parent@sccvalenzuela.edu.ph' }
+    { studentId: 'SCC-2026-001', name: 'Juan Dela Cruz', email: 'juan@sccvalenzuela.edu.ph', section: 'Grade 10 - Section A', parentEmail: 'parent@sccvalenzuela.edu.ph' },
+    { studentId: 'SCC-2026-002', name: 'Ana Lopez', email: 'ana@sccvalenzuela.edu.ph', section: 'Grade 10 - Section A', parentEmail: 'parent@sccvalenzuela.edu.ph' }
   ]);
   await collection('teachers').insertMany(users.filter(user => user.role === 'teacher').map(user => ({ name: user.name, email: user.email, subjects: user.subjects, workload: 2, unavailable: [] })));
-  await collection('sections').insertMany([{ name: 'Grade 10 - St. Catherine', adviser: 'Maria Santos', gradeLevel: 'Grade 10' }, { name: 'Grade 9 - St. Dominic', adviser: 'Maria Santos', gradeLevel: 'Grade 9' }]);
+  await collection('sections').insertMany([{ name: 'Grade 10 - Section A', sectionName: 'Section A', adviser: 'Maria Santos', gradeLevel: 'Grade 10' }, { name: 'Grade 9 - St. Dominic', adviser: 'Maria Santos', gradeLevel: 'Grade 9' }]);
   await collection('subjects').insertMany(['Mathematics', 'Science', 'English', 'Filipino'].map(name => ({ name })));
   await collection('rooms').insertMany([{ name: 'Room 201', capacity: 40 }, { name: 'Science Lab', capacity: 32 }, { name: 'Room 203', capacity: 40 }]);
   await collection('teacher_assignments').insertMany([
-    { subject: 'Mathematics', section: 'Grade 10 - St. Catherine', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Room 201' },
-    { subject: 'Science', section: 'Grade 10 - St. Catherine', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Science Lab' },
-    { subject: 'English', section: 'Grade 10 - St. Catherine', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 203' },
-    { subject: 'Filipino', section: 'Grade 10 - St. Catherine', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 201' }
+    { subject: 'Mathematics', section: 'Grade 10 - Section A', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Room 201' },
+    { subject: 'Science', section: 'Grade 10 - Section A', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Science Lab' },
+    { subject: 'English', section: 'Grade 10 - Section A', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 203' },
+    { subject: 'Filipino', section: 'Grade 10 - Section A', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 201' }
   ]);
   await collection('config').insertOne({ _id: 'system', weights: { Quiz: 0.3, Exam: 0.5, Project: 0.2 }, days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
     timeSlots: [{ start: '08:00', end: '09:00' }, { start: '09:15', end: '10:15' }, { start: '10:30', end: '11:30' }, { start: '13:00', end: '14:00' }] });
   await collection('schedules').insertMany([
-    { subject: 'Mathematics', section: 'Grade 10 - St. Catherine', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Room 201', day: 'Mon', dayIndex: 0, start: '08:00', end: '09:00', substituteEmail: '', teacherStatus: 'Absent' },
-    { subject: 'Science', section: 'Grade 10 - St. Catherine', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Science Lab', day: 'Mon', dayIndex: 0, start: '09:15', end: '10:15', substituteEmail: '', teacherStatus: 'Present' },
-    { subject: 'English', section: 'Grade 10 - St. Catherine', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 203', day: 'Mon', dayIndex: 0, start: '08:00', end: '09:00', substituteEmail: '', teacherStatus: 'Present' },
-    { subject: 'Filipino', section: 'Grade 10 - St. Catherine', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 201', day: 'Tue', dayIndex: 1, start: '08:00', end: '09:00', substituteEmail: '', teacherStatus: 'Present' }
+    { subject: 'Mathematics', section: 'Grade 10 - Section A', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Room 201', day: 'Mon', dayIndex: 0, start: '08:00', end: '09:00', substituteEmail: '', teacherStatus: 'Absent' },
+    { subject: 'Science', section: 'Grade 10 - Section A', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', room: 'Science Lab', day: 'Mon', dayIndex: 0, start: '09:15', end: '10:15', substituteEmail: '', teacherStatus: 'Present' },
+    { subject: 'English', section: 'Grade 10 - Section A', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 203', day: 'Mon', dayIndex: 0, start: '08:00', end: '09:00', substituteEmail: '', teacherStatus: 'Present' },
+    { subject: 'Filipino', section: 'Grade 10 - Section A', teacherEmail: 'cruz@sccvalenzuela.edu.ph', teacherName: 'Liza Cruz', room: 'Room 201', day: 'Tue', dayIndex: 1, start: '08:00', end: '09:00', substituteEmail: '', teacherStatus: 'Present' }
   ]);
   const sampleBatches = [
     { subject: 'Mathematics', period: 'Prelim', teacherEmail: 'reyes@sccvalenzuela.edu.ph', teacherName: 'Ramon Reyes', status: 'Pending Review',
@@ -760,7 +931,7 @@ async function seed() {
   ];
   for (const sample of sampleBatches) {
     const batch = { subject: sample.subject, period: sample.period, teacherEmail: sample.teacherEmail, teacherName: sample.teacherName,
-      section: 'Grade 10 - St. Catherine', status: sample.status, uploadedAt: new Date(), history: [{ at: new Date(), by: sample.teacherName, action: sample.status }] };
+      section: 'Grade 10 - Section A', status: sample.status, uploadedAt: new Date(), history: [{ at: new Date(), by: sample.teacherName, action: sample.status }] };
     const inserted = await collection('uploads').insertOne({ ...batch });   // copy: insertOne adds _id to what it receives, and the grades below must not share it
     await collection('grades').insertMany(sample.grades.map(grade => ({ ...grade, ...batch, uploadId: String(inserted.insertedId),
       status: sample.status, final: sample.status === 'Finalized' ? grade.computed : null, finalizedAt: sample.status === 'Finalized' ? new Date() : null })));
