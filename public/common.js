@@ -53,6 +53,8 @@ button,.button,#nav a{min-height:42px;touch-action:manipulation}
 }
 @media(hover:none){button,.button,#nav a{min-height:44px}}
 `;
+const SITE_FOOTER_CSS = `.site-footer{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px 22px;margin-top:32px;padding:20px 4px 4px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}.site-footer strong{color:var(--forest)}.site-footer address{font-style:normal}.site-footer a{color:inherit;overflow-wrap:anywhere}`;
+const SITE_FOOTER = `<footer class="site-footer"><div><strong>Campus</strong><br>202 Sto. Rosario St., Mapulang Lupa, Valenzuela City, Metro Manila, Philippines<br><a href="https://www.sccvofficial.com/" target="_blank" rel="noopener noreferrer">www.sccvofficial.com</a></div><div><strong>Telephone</strong><br><a href="tel:+63234431860">(02) 3443 1860</a></div><div><strong>Email</strong><br><a href="mailto:st.catherinecollegeofvalenzuela@yahoo.com">st.catherinecollegeofvalenzuela@yahoo.com</a></div><div><strong>© 2026 St. Catherine College of Valenzuela, Inc.</strong> All rights reserved.<br><a href="/privacy.html">Privacy Policy</a> &middot; <a href="/terms.html">Terms of Service</a></div></footer>`;
 
 // The login page saves this JSON user profile here; no value means the person is signed out.
 const user = JSON.parse(localStorage.user || 'null');   // saved at login
@@ -93,8 +95,8 @@ const badge = (s) => {
 function init(title) {
   if (!user) { location = 'index.html'; return; }
   document.title = `${title} | St. Catherine College Portal`;
-  document.head.insertAdjacentHTML('beforeend', '<link rel="icon" href="/school-logo.webp" type="image/webp"><style>' + CSS + RESPONSIVE_CSS + '#nav .brand img{width:60px;height:60px}@media(max-width:760px){#nav .brand img{width:48px;height:48px}}</style><meta name=viewport content="width=device-width,initial-scale=1">');
-  const links = [['dashboard.html', 'Dashboard'], ['grades.html', 'Grades'], ['schedule.html', 'Class schedule'], ['announcements.html', 'Announcements']];
+  document.head.insertAdjacentHTML('beforeend', '<link rel="icon" href="/school-logo.webp" type="image/webp"><style>' + CSS + RESPONSIVE_CSS + SITE_FOOTER_CSS + '#nav .brand img{width:60px;height:60px}@media(max-width:760px){#nav .brand img{width:48px;height:48px}}</style><meta name=viewport content="width=device-width,initial-scale=1">');
+  const links = [['dashboard.html', 'Dashboard'], ['grades.html', 'Grades'], ['schedule.html', 'Class schedule'], ['announcements.html', 'Announcements'], ['privacy.html', 'Privacy Policy'], ['terms.html', 'Terms of Service']];
   if (['admin', 'adviser', 'student', 'parent'].includes(user.role)) links.push(['reports.html', 'Report cards']);
   if (['admin', 'adviser', 'student', 'parent'].includes(user.role)) links.push(['requests.html', 'Document requests']);
   if (['admin', 'adviser', 'student', 'parent'].includes(user.role)) links.push(['documents.html', 'Document tracking']);
@@ -108,6 +110,7 @@ function init(title) {
     navLinks.classList.toggle('open', !expanded);
   });
   document.getElementById('title').textContent = title;
+  document.querySelector('main').insertAdjacentHTML('beforeend', SITE_FOOTER);
 }
 
 // Clear saved login details and notify server to invalidate session

@@ -54,6 +54,8 @@ On an empty database, the first startup seeds sections, students, parent/teacher
 ## Pages and workflows
 
 - `public/index.html` signs in and stores the local session token in browser storage.
+- `public/privacy.html` displays the public privacy policy and contact details.
+- `public/terms.html` displays the public Terms of Service.
 - `public/dashboard.html` loads live, role-scoped counts, grades, schedules, announcements, and notifications.
 - `public/students.html` registers students, captures student and parent email addresses, and creates or resets the student's login password.
 - `public/admin.html` manages school records, password-change requests, grading weights, teacher assignments, schedule generation, and absence/substitute actions.
@@ -63,7 +65,7 @@ On an empty database, the first startup seeds sections, students, parent/teacher
 - `public/announcements.html` supports school-wide, role, section, and individual-user targeting, with administrator edit/delete history and restoration from the archive.
 - `public/requests.html` lets students/parents request documents and staff update request statuses.
 - `app.js` contains the MongoDB connection, first-run seed, role checks, data validation, grade calculation, scheduling/conflict checks, substitutions, CRUD APIs, and report/email records. `server.js` is the compatibility entry point.
-- `public/common.js` contains shared navigation, API requests, responsive styles, and HTML escaping.
+- `public/common.js` contains shared navigation, site footer, API requests, responsive styles, and HTML escaping.
 
 ## Plain-language guide to the files
 
