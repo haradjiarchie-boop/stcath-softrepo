@@ -30,6 +30,34 @@ const collection = name => db.collection(name);
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 const sendError = (res, error, status = 400) => res.status(status).json({ error });
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const emailTransport = () => {
+  const smtpUser = process.env.SMTP_USER, smtpPass = process.env.SMTP_PASS;
+  if (!smtpUser || !smtpPass) return null;
+  const port = Number(process.env.SMTP_PORT || 465);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SMTP_PORT must be a valid port number.');
+  return {
+    from: process.env.SMTP_FROM || smtpUser,
+    transport: nodemailer.createTransport({
+      host: process.env.SMTP_HOST || 'smtp.gmail.com', port, secure: port === 465,
+      auth: { user: smtpUser, pass: smtpPass.replace(/\s/g, '') }
+    })
+  };
+};
+const passwordResetUrl = token => {
+  if (!process.env.APP_BASE_URL) return null;
+  try {
+    const url = new URL(process.env.APP_BASE_URL);
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
+      (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname))) return null;
+    url.pathname = '/reset-password.html';
+    url.search = '';
+    url.hash = '';
+    url.searchParams.set('token', token);
+    return url.toString();
+  } catch {
+    return null;
+  }
+};
 const route = handler => (req, res) => Promise.resolve(handler(req, res)).catch(error => {
   console.error(error);
   res.status(500).json({ error: 'The request could not be completed.' });
@@ -44,6 +72,10 @@ const cleanUser = user => {
   const { pw, ...safe } = user;
   return safe;
 };
+const invalidateUserSessions = userId => {
+  for (const [token, user] of sessions) if (String(user._id) === String(userId)) sessions.delete(token);
+};
+const invalidatePasswordResets = userId => collection('password_resets').deleteMany({ userId });
 const safeId = id => ObjectId.isValid(id) ? new ObjectId(id) : null;
 const overlap = (a, b) => a.day === b.day && a.start < b.end && b.start < a.end;
 const publicSchedule = row => ({ ...row, _id: String(row._id) });
@@ -78,6 +110,63 @@ app.post('/api/login', route(async (req, res) => {
   sessions.set(token, cleanUser(user));
   res.json({ token, user: cleanUser(user) });
 }));
+app.post('/api/password/forgot', route(async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+    return sendError(res, 'Enter a valid email address.');
+  const mailer = emailTransport();
+  if (!mailer) return sendError(res, 'Password reset email is not configured. Contact the school administrator.', 503);
+  if (!passwordResetUrl('validation-token'))
+    return sendError(res, 'Password reset links are not configured. Contact the school administrator.', 503);
+
+  const genericMessage = 'If an account exists for that email, password reset instructions will be sent.';
+  const user = await collection('users').findOne({ email });
+  if (!user) return res.json({ message: genericMessage });
+
+  const now = new Date();
+  const existing = await collection('password_resets').findOne({ userId: user._id });
+  if (existing && existing.createdAt > new Date(now.getTime() - 60 * 1000))
+    return res.json({ message: genericMessage });
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hash(token);
+  const resetUrl = passwordResetUrl(token);
+  await collection('password_resets').updateOne({ userId: user._id }, {
+    $set: { tokenHash, createdAt: now, expiresAt: new Date(now.getTime() + 30 * 60 * 1000) }
+  }, { upsert: true });
+
+  try {
+    await mailer.transport.sendMail({
+      from: mailer.from, to: email, subject: 'Reset your St. Catherine portal password',
+      text: `Use this link to reset your password. It expires in 30 minutes:\n\n${resetUrl}\n\nIf you did not request this, you can ignore this email.`,
+      html: `<p>Use this link to reset your St. Catherine portal password. It expires in 30 minutes:</p><p><a href="${escapeHtml(resetUrl)}">Reset password</a></p><p>If you did not request this, you can ignore this email.</p>`
+    });
+  } catch (error) {
+    console.error('Password reset email delivery failed:', error.message);
+    await collection('password_resets').deleteOne({ userId: user._id, tokenHash });
+    return sendError(res, 'Could not send the reset email. Check the email settings or try again later.', 502);
+  }
+  res.json({ message: genericMessage });
+}));
+app.post('/api/password/reset', route(async (req, res) => {
+  const token = String(req.body.token || '');
+  const newPassword = String(req.body.newPassword || '');
+  if (!/^[a-f0-9]{64}$/i.test(token)) return sendError(res, 'This reset link is invalid or has expired.', 400);
+  if (newPassword.length < 8) return sendError(res, 'Choose a password with at least 8 characters.');
+  const tokenHash = hash(token);
+  const now = new Date();
+  const reset = await collection('password_resets').findOne({ tokenHash, expiresAt: { $gt: now } });
+  if (!reset) return sendError(res, 'This reset link is invalid or has expired.', 400);
+  const claimed = await collection('password_resets').deleteOne({ tokenHash, expiresAt: { $gt: now } });
+  if (!claimed.deletedCount) return sendError(res, 'This reset link is invalid or has expired.', 400);
+  const result = await collection('users').updateOne({ _id: reset.userId }, {
+    $set: { pw: hash(newPassword), passwordChangedAt: now }
+  });
+  if (!result.matchedCount) return sendError(res, 'This reset link is invalid or has expired.', 400);
+  await collection('password_resets').deleteMany({ userId: reset.userId });
+  invalidateUserSessions(reset.userId);
+  res.json({ ok: true });
+}));
 app.get('/api/me', auth(), (req, res) => res.json(req.user));
 app.post('/api/logout', auth(), (req, res) => {
   const token = req.get('token');
@@ -91,6 +180,7 @@ app.put('/api/password', auth(), route(async (req, res) => {
   const account = await collection('users').findOne({ _id: req.user._id, pw: hash(currentPassword) });
   if (!account) return sendError(res, 'Current password is incorrect.', 401);
   await collection('users').updateOne({ _id: account._id }, { $set: { pw: hash(newPassword), passwordChangedAt: new Date() } });
+  await invalidatePasswordResets(account._id);
   res.json({ ok: true });
 }));
 
@@ -292,8 +382,8 @@ app.post('/api/reports/:id/email', auth(['admin', 'adviser']), route(async (req,
     return sendError(res, 'This report card is outside your assigned section.', 403);
   const student = await collection('students').findOne({ studentId: report.studentId });
   if (!student?.parentEmail) return sendError(res, 'Add a parent email to this student record before sending a report card.', 422);
-  const smtpUser = process.env.SMTP_USER, smtpPass = process.env.SMTP_PASS;
-  if (!smtpUser || !smtpPass) return sendError(res, 'Gmail delivery is not configured. Add SMTP_USER and SMTP_PASS in the hosting environment.', 503);
+  const mailer = emailTransport();
+  if (!mailer) return sendError(res, 'Gmail delivery is not configured. Add SMTP_USER and SMTP_PASS in the hosting environment.', 503);
   const grades = await collection('grades').find({
     studentId: report.studentId, period: report.period, status: 'Finalized', archivedAt: { $exists: false }
   }).toArray();
@@ -302,16 +392,11 @@ app.post('/api/reports/:id/email', auth(['admin', 'adviser']), route(async (req,
   const rows = grades.map(grade => `<tr><td>${escapeHtml(grade.subject)}</td><td>${escapeHtml(grade.teacherName)}</td>
     <td>${Object.entries(grade.components || {}).map(([name, value]) => `${escapeHtml(name)}: ${escapeHtml(value)}`).join('<br>')}</td>
     <td>${escapeHtml(grade.final)}</td><td>${grade.final >= 75 ? 'Passed' : 'Failed'}</td></tr>`).join('');
-  const port = Number(process.env.SMTP_PORT || 465);
-  const transport = nodemailer.createTransport({
-    host: process.env.SMTP_HOST || 'smtp.gmail.com', port, secure: port === 465,
-    auth: { user: smtpUser, pass: smtpPass.replace(/\s/g, '') }
-  });
   const email = { reportId: String(id), studentId: report.studentId, recipient: student.parentEmail,
     subject, mode: 'Gmail SMTP', sentBy: req.user.name, sentAt: new Date() };
   try {
-    await transport.sendMail({
-      from: process.env.SMTP_FROM || smtpUser, to: student.parentEmail, subject,
+    await mailer.transport.sendMail({
+      from: mailer.from, to: student.parentEmail, subject,
       text: `${report.studentName} · ${report.period}\nStudent ID: ${report.studentId}\n\n${grades.map(grade => `${grade.subject} · ${grade.teacherName}\n${Object.entries(grade.components || {}).map(([name, value]) => `${name}: ${value}`).join(', ')}\nFinal: ${grade.final} (${grade.final >= 75 ? 'Passed' : 'Failed'})`).join('\n\n')}`,
       html: `<h2>${escapeHtml(report.studentName)} · ${escapeHtml(report.period)}</h2><p>Student ID: ${escapeHtml(report.studentId)} · ${escapeHtml(report.section)}</p><table><thead><tr><th>Subject</th><th>Teacher</th><th>Components</th><th>Final grade</th><th>Remarks</th></tr></thead><tbody>${rows}</tbody></table>`
     });
@@ -516,6 +601,7 @@ app.put('/api/students/:studentId', auth(['admin']), route(async (req, res) => {
     const update = { name: v.data.name, email: v.data.email, section: v.data.section };
     if (password) update.pw = hash(password);
     await collection('users').updateOne({ _id: account._id }, { $set: update });
+    if (password) await invalidatePasswordResets(account._id);
   } else {
     await collection('users').insertOne({ name: v.data.name, email: v.data.email, role: 'student', studentId: old.studentId, section: v.data.section, pw: hash(password) });
   }
@@ -670,6 +756,8 @@ async function ensureEnhancements() {
   }
   try { await collection('students').createIndex({ studentId: 1 }, { unique: true }); } catch (e) { console.warn('Student ID index not created:', e.message); }
   try { await collection('users').createIndex({ email: 1 }, { unique: true, sparse: true }); } catch (e) { console.warn('User email index not created:', e.message); }
+  try { await collection('password_resets').createIndex({ userId: 1 }, { unique: true }); } catch (e) { console.warn('Password reset user index not created:', e.message); }
+  try { await collection('password_resets').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch (e) { console.warn('Password reset expiry index not created:', e.message); }
   const required = (await collection('config').findOne({ _id: 'system' })).requiredDocuments || [];
   for (const s of await collection('students').find({ studentId: { $exists: true } }).toArray())
     if (!(await collection('student_documents').countDocuments({ studentId: s.studentId })) && required.length)
@@ -845,6 +933,7 @@ app.put('/api/manage/:entity/:id', auth(['admin']), route(async (req, res) => {
   if (name === 'teacher_assignments') fields.teacherName = merged.teacherName;
   const result = await collection(name).updateOne({ _id: id }, { $set: fields });
   if (!result.matchedCount) return sendError(res, 'Record not found.', 404);
+  if (name === 'users' && fields.pw) await invalidatePasswordResets(id);
   if (name === 'sections' && fields.name && fields.name !== old.name)   // keep related records pointing at the renamed section
     for (const c of ['students', 'teacher_assignments', 'schedules']) await collection(c).updateMany({ section: old.name }, { $set: { section: fields.name } });
   res.json({ ok: true });
@@ -857,6 +946,7 @@ app.delete('/api/manage/:entity/:id', auth(['admin']), route(async (req, res) =>
   const blocked = await dependents(name, item);
   if (blocked) return sendError(res, blocked, 409);
   await collection(name).deleteOne({ _id: id });
+  if (name === 'users') await invalidatePasswordResets(id);
   if (name === 'students') {
     await collection('student_documents').deleteMany({ studentId: item.studentId });
     await collection('users').deleteMany({ role: 'student', studentId: item.studentId });
